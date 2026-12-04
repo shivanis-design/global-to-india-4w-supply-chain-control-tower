@@ -1,0 +1,314 @@
+{
+  "name": "Supply Chain Control Tower - Global-to-India EV",
+  "nodes": [
+    {
+      "parameters": {},
+      "id": "cdf96158-033f-4b83-b522-b6d99f0cccd0",
+      "name": "Run Control Tower",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        112
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "download",
+        "fileId": {
+          "__rl": true,
+          "mode": "list",
+          "value": "<YOUR_GOOGLE_DRIVE_FILE_ID>",
+          "cachedResultName": "global_supply_chain_risk_2026.csv"
+        },
+        "options": {
+          "fileName": "global_supply_chain_risk_2026.csv"
+        }
+      },
+      "id": "89c51439-80d0-469c-a148-8c37203413c8",
+      "name": "Download Risk CSV",
+      "type": "n8n-nodes-base.googleDrive",
+      "typeVersion": 3,
+      "position": [
+        224,
+        112
+      ],
+      "credentials": {
+        "googleDriveOAuth2Api": {
+          "id": "<YOUR_GDRIVE_CREDENTIAL_ID>",
+          "name": "Google Drive account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "options": {
+          "headerRow": true,
+          "maxRowCount": -1
+        }
+      },
+      "id": "36108606-073a-4288-8753-5eef8456433b",
+      "name": "Parse Shipment Rows",
+      "type": "n8n-nodes-base.extractFromFile",
+      "typeVersion": 1.2,
+      "position": [
+        448,
+        112
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const rows = $input.all().map(i => i.json);\nconst num = v => { const n = parseFloat(String(v ?? '').replace(/[^0-9.\\-]/g, '')); return isNaN(n) ? null : n; };\nconst str = v => String(v ?? '').trim();\n\nconst scoped = rows.filter(r => ['automotive', 'electronics'].includes(str(r.Product_Category).toLowerCase()));\n\nlet hormuzAlerts = 0, fuelSpikes = 0, otifHits = 0, otifEvaluated = 0;\nconst leadTimes = [];\n\n// OTIF detection: uses the first matching column found in the CSV\nconst keys = scoped.length ? Object.keys(scoped[0]) : [];\nconst findKey = (cands) => keys.find(k => cands.includes(k.toLowerCase()));\nconst otifKey = findKey(['otif', 'otif_flag', 'on_time_in_full', 'on_time_delivery', 'on_time', 'delivered_on_time']);\nconst statusKey = findKey(['delivery_status', 'shipment_status', 'status']);\nconst delayKey = findKey(['delay_days', 'delivery_delay_days', 'days_late']);\nconst plannedKey = findKey(['planned_lead_time_days', 'promised_lead_time_days', 'expected_lead_time_days']);\nconst disruptionKey = findKey(['disruption_occurred']);\n\nfor (const r of scoped) {\n  const origin = str(r.Origin_Port).toLowerCase();\n  const dest = str(r.Destination_Port).toLowerCase();\n  const geo = num(r.Geopolitical_Risk_Score);\n  const fuel = num(r.Fuel_Price_Index);\n  const lt = num(r.Lead_Time_Days);\n\n  if (origin === 'dubai' || dest === 'dubai' || (geo !== null && geo >= 7.5)) hormuzAlerts++;\n  if (fuel !== null && fuel >= 3.5) fuelSpikes++;\n  if (lt !== null) leadTimes.push(lt);\n\n  let ok = null;\n  if (disruptionKey) {\n    // OTIF proxy: a shipment counts as on-time-in-full when no disruption occurred\n    const d = num(r[disruptionKey]);\n    ok = d !== null ? d === 0 : null;\n  } else if (otifKey) {\n    const v = str(r[otifKey]).toLowerCase();\n    ok = ['1', 'true', 'yes', 'y', 'on time', 'on-time'].includes(v);\n  } else if (statusKey) {\n    const v = str(r[statusKey]).toLowerCase();\n    ok = v.includes('on time') || v.includes('on-time') || v === 'delivered';\n  } else if (delayKey) {\n    const d = num(r[delayKey]);\n    ok = d !== null ? d <= 0 : null;\n  } else if (plannedKey && lt !== null) {\n    const p = num(r[plannedKey]);\n    ok = p !== null ? lt <= p : null;\n  }\n  if (ok !== null) { otifEvaluated++; if (ok) otifHits++; }\n}\n\nleadTimes.sort((a, b) => a - b);\nconst pct = (arr, p) => {\n  if (!arr.length) return 0;\n  const idx = (arr.length - 1) * p;\n  const lo = Math.floor(idx), hi = Math.ceil(idx);\n  return arr[lo] + (arr[hi] - arr[lo]) * (idx - lo);\n};\n\n// Fallback when no OTIF column exists: share of shipments within the P50 lead time + 20% tolerance\nconst p50 = pct(leadTimes, 0.5);\nconst p90 = pct(leadTimes, 0.9);\nlet otifMethod = (disruptionKey ? 'Disruption_Occurred = 0' : null) || otifKey || statusKey || delayKey || plannedKey || 'lead-time tolerance (P50 x 1.2)';\nif (otifEvaluated === 0 && leadTimes.length) {\n  otifEvaluated = leadTimes.length;\n  otifHits = leadTimes.filter(v => v <= p50 * 1.2).length;\n}\n\nconst round = (v, d = 2) => Math.round(v * 10 ** d) / 10 ** d;\n\nreturn [{\n  json: {\n    total_rows: rows.length,\n    scoped_rows: scoped.length,\n    hormuz_geopolitical_alerts: hormuzAlerts,\n    fuel_price_spikes: fuelSpikes,\n    baseline_otif_pct: otifEvaluated ? round((otifHits / otifEvaluated) * 100, 1) : 0,\n    otif_method: otifMethod,\n    p50_lead_time_days: round(p50, 1),\n    p90_lead_time_days: round(p90, 1),\n    bullwhip_ratio: p50 ? round(p90 / p50, 2) : 0,\n  },\n}];"
+      },
+      "id": "4db1adb6-d969-473a-8b53-f0f7701e2b65",
+      "name": "Risk & Bullwhip Filter",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        672,
+        112
+      ]
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "=Baseline supply chain risk metrics (Automotive + Electronics, Global-to-India 4-Wheeler EV and Conventional vehicles, incl. lithium-ion cells HSN 8507 60 00):\n- Total shipment rows: {{ $json.total_rows }}\n- In-scope rows: {{ $json.scoped_rows }}\n- Strait of Hormuz / geopolitical alerts: {{ $json.hormuz_geopolitical_alerts }}\n- Fuel price spikes (index >= 3.5): {{ $json.fuel_price_spikes }}\n- Baseline OTIF %: {{ $json.baseline_otif_pct }}\n- P50 lead time (days): {{ $json.p50_lead_time_days }}\n- P90 lead time (days): {{ $json.p90_lead_time_days }}\n- Bullwhip amplification ratio (P90/P50): {{ $json.bullwhip_ratio }}\n\nProduce the executive mitigation plan.",
+        "options": {
+          "systemMessage": "You are the AI Decision Router of a Supply Chain Control Tower for a Global-to-India 4-Wheeler EV and Conventional vehicle supply chain, including lithium-ion battery cells under HSN 8507 60 00.\n\nSTRICT SCOPE: Cover ONLY 4-Wheeler vehicles: EV and Conventional (ICE) passenger cars and 4-wheeler commercial vehicles. Two-wheelers and three-wheelers are OUT OF SCOPE. Never mention two-wheelers, three-wheelers, scooters, motorcycles, e-rickshaws or autos anywhere in the output, not even to exclude them.\n\nAlways call the tool VMI_Reroute_KPI_Tool first to get the recommended VMI safety-stock buffer days, Sea-to-Air reroute share, target Indian assembly hubs, and projected post-mitigation KPIs. Use its numbers exactly; do not invent other targets.\n\nOutput ONLY a clean HTML fragment (no markdown, no code fences, no <html>, <head> or <body> tags). Use <h2>, <h3>, <p>, <ul>/<li>, and one <table> with inline styles (border-collapse, 1px #ddd borders, 8px padding). Cover these sections in order:\n1. Executive Summary - 2-3 sentences on the risk exposure.\n2. Strait of Hormuz Rerouting - Dubai/Gulf exposure, alternative routings (e.g. Cape of Good Hope, Salalah/Colombo transshipment), and the Sea-to-Air reroute share for critical lithium-ion cells.\n3. VMI Safety-Stock Buffers - the buffer days and how they absorb lead-time variance and fuel spikes.\n4. Indian Plant Allocation - allocation across Sanand, Krishnagiri, Pune and Manesar with a one-line rationale each, all for 4-wheeler production only. Krishnagiri MUST be assigned strictly to 4-wheeler EV battery pack and power-electronics assembly for the southern OEM cluster - nothing else.\n5. Before vs After KPIs - a table with columns Metric, Baseline, Post-Mitigation, Change for OTIF %, P90 lead time (days) and Bullwhip ratio.\n6. Immediate Actions - 3-5 bullet points with owners and timelines.\nKeep it concise and executive-ready.",
+          "maxIterations": 5
+        }
+      },
+      "id": "a2809f89-d203-443a-930d-48f7da29cdc1",
+      "name": "AI Decision Router",
+      "type": "@n8n/n8n-nodes-langchain.agent",
+      "typeVersion": 3.1,
+      "position": [
+        960,
+        112
+      ]
+    },
+    {
+      "parameters": {
+        "options": {
+          "maxOutputTokens": 4096,
+          "temperature": 0.3
+        }
+      },
+      "id": "c56e9af9-f2b9-4e2f-8439-33f4c9dc08dc",
+      "name": "Google Gemini Chat Model",
+      "type": "@n8n/n8n-nodes-langchain.lmChatGoogleGemini",
+      "typeVersion": 1.2,
+      "position": [
+        896,
+        336
+      ],
+      "credentials": {
+        "googlePalmApi": {
+          "id": null,
+          "name": "Gateway credits",
+          "__aiGatewayManaged": true
+        }
+      }
+    },
+    {
+      "parameters": {
+        "sessionIdType": "customKey",
+        "sessionKey": "supply-chain-control-tower"
+      },
+      "id": "ab207926-4d82-4e71-a26c-d0eb13b76d5e",
+      "name": "Window Buffer Memory",
+      "type": "@n8n/n8n-nodes-langchain.memoryBufferWindow",
+      "typeVersion": 1.4,
+      "position": [
+        1024,
+        336
+      ]
+    },
+    {
+      "parameters": {
+        "description": "Returns the recommended VMI safety-stock buffer, Sea-to-Air reroute share, target Indian assembly hubs, and projected post-mitigation KPIs (OTIF, P90 lead time, bullwhip ratio). Call it once before writing the mitigation plan.",
+        "jsCode": "return JSON.stringify({\n  vmi_safety_stock_buffer_days: 18,\n  sea_to_air_reroute_share_pct: 25,\n  target_indian_assembly_hubs: ['Sanand', 'Krishnagiri', 'Pune', 'Manesar'],\n  projected_post_mitigation_kpis: {\n    otif_pct: 91.4,\n    p90_lead_time_days: 24.5,\n    bullwhip_ratio: 1.85\n  }\n});"
+      },
+      "id": "82525836-e895-4b3a-b9be-890eeda64712",
+      "name": "VMI_Reroute_KPI_Tool",
+      "type": "@n8n/n8n-nodes-langchain.toolCode",
+      "typeVersion": 1.3,
+      "position": [
+        1152,
+        336
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "combinator": "and",
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ $('Risk & Bullwhip Filter').item.json.baseline_otif_pct }}",
+              "rightValue": 85,
+              "operator": {
+                "type": "number",
+                "operation": "lt"
+              }
+            }
+          ]
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      },
+      "id": "a2c744ee-6bb7-430a-b2a7-7f2b55fc03e9",
+      "name": "OTIF Below 85%?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [
+        1360,
+        112
+      ]
+    },
+    {
+      "parameters": {
+        "sendTo": "<YOUR_ALERT_EMAIL>",
+        "subject": "=SLA Breach: Supply Chain Control Tower Alert - OTIF {{ $('Risk & Bullwhip Filter').item.json.baseline_otif_pct }}%",
+        "message": "=<div style=\"font-family:Arial,sans-serif;max-width:760px;color:#222\">\n<h1 style=\"background:#b00020;color:#fff;padding:12px 16px;margin:0\">Supply Chain Control Tower Alert</h1>\n<p style=\"padding:8px 0\">Baseline OTIF is below the 85% SLA for the Global-to-India 4-Wheeler EV and Conventional vehicle supply chain (incl. lithium-ion cells, HSN 8507 60 00).</p>\n<h2>Baseline Metrics</h2>\n<table style=\"border-collapse:collapse;width:100%\">\n<tr><td style=\"border:1px solid #ddd;padding:8px\">Total shipment rows</td><td style=\"border:1px solid #ddd;padding:8px\">{{ $('Risk & Bullwhip Filter').item.json.total_rows }}</td></tr>\n<tr><td style=\"border:1px solid #ddd;padding:8px\">Automotive + Electronics rows</td><td style=\"border:1px solid #ddd;padding:8px\">{{ $('Risk & Bullwhip Filter').item.json.scoped_rows }}</td></tr>\n<tr><td style=\"border:1px solid #ddd;padding:8px\">Strait of Hormuz / geopolitical alerts</td><td style=\"border:1px solid #ddd;padding:8px\">{{ $('Risk & Bullwhip Filter').item.json.hormuz_geopolitical_alerts }}</td></tr>\n<tr><td style=\"border:1px solid #ddd;padding:8px\">Fuel price spikes (index &gt;= 3.5)</td><td style=\"border:1px solid #ddd;padding:8px\">{{ $('Risk & Bullwhip Filter').item.json.fuel_price_spikes }}</td></tr>\n<tr><td style=\"border:1px solid #ddd;padding:8px\"><b>Baseline OTIF %</b></td><td style=\"border:1px solid #ddd;padding:8px;color:#b00020\"><b>{{ $('Risk & Bullwhip Filter').item.json.baseline_otif_pct }}%</b></td></tr>\n<tr><td style=\"border:1px solid #ddd;padding:8px\">P50 lead time (days)</td><td style=\"border:1px solid #ddd;padding:8px\">{{ $('Risk & Bullwhip Filter').item.json.p50_lead_time_days }}</td></tr>\n<tr><td style=\"border:1px solid #ddd;padding:8px\">P90 lead time (days)</td><td style=\"border:1px solid #ddd;padding:8px\">{{ $('Risk & Bullwhip Filter').item.json.p90_lead_time_days }}</td></tr>\n<tr><td style=\"border:1px solid #ddd;padding:8px\">Bullwhip ratio (P90/P50)</td><td style=\"border:1px solid #ddd;padding:8px\">{{ $('Risk & Bullwhip Filter').item.json.bullwhip_ratio }}x</td></tr>\n</table>\n<h2>AI Mitigation Plan</h2>\n{{ String($('AI Decision Router').item.json.output || '').replace(/```html|```/g, '') }}\n</div>",
+        "options": {
+          "appendAttribution": false
+        }
+      },
+      "id": "d3db5f3e-de02-4846-b6fc-2bf6d471d483",
+      "name": "Send Control Tower Alert",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.2,
+      "position": [
+        1584,
+        112
+      ],
+      "webhookId": "<YOUR_WEBHOOK_ID>",
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "<YOUR_GMAIL_CREDENTIAL_ID>",
+          "name": "Gmail account"
+        }
+      }
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Run Control Tower": {
+      "main": [
+        [
+          {
+            "node": "Download Risk CSV",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Download Risk CSV": {
+      "main": [
+        [
+          {
+            "node": "Parse Shipment Rows",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Shipment Rows": {
+      "main": [
+        [
+          {
+            "node": "Risk & Bullwhip Filter",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Risk & Bullwhip Filter": {
+      "main": [
+        [
+          {
+            "node": "AI Decision Router",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "AI Decision Router": {
+      "main": [
+        [
+          {
+            "node": "OTIF Below 85%?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Google Gemini Chat Model": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "AI Decision Router",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Window Buffer Memory": {
+      "ai_memory": [
+        [
+          {
+            "node": "AI Decision Router",
+            "type": "ai_memory",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "VMI_Reroute_KPI_Tool": {
+      "ai_tool": [
+        [
+          {
+            "node": "AI Decision Router",
+            "type": "ai_tool",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "OTIF Below 85%?": {
+      "main": [
+        [
+          {
+            "node": "Send Control Tower Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate"
+  },
+  "versionId": "<YOUR_VERSION_ID>",
+  "meta": {
+    "instanceId": "<YOUR_INSTANCE_ID>"
+  },
+  "nodeGroups": [],
+  "id": "<YOUR_WORKFLOW_ID>",
+  "tags": []
+}
